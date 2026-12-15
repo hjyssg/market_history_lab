@@ -62,6 +62,7 @@
 - **statistic_by_month.py**：月度平均收益（季节性）
 - **statistic_specific_month.py**：指定月份分布统计
 - **when_japan_crash_how_spx_do.py**：日本暴跌时美日市场对比
+- **analyze_current_correction.py**：^NDX / ^SPX 当前调整还要多久——历史回撤事件时长/条件统计 + 形态相似窗口（输出到 `reports/correction_duration/`）
 
 ### 2.2 `scripts/Comparison_Script/`
 - **compare_qqq_with_bitcoin_return.py**：NDX vs BTC 月度资金曲线
