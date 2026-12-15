@@ -25,7 +25,14 @@ EASTMONEY_SECID = {
     "^NDX": "100.NDX",     # 纳斯达克100 指数
 }
 
-# 第三备用源（只用于补齐更早的历史）：Sina 美股日线，代码用点号写法（BRK-B -> BRK.B）
+# 第三备用源（也用于补齐更早的历史）：Sina 美股日线
+# 个股代码用点号写法（BRK-B -> BRK.B）；指数在 Sina 用带前导点的专用代码
+SINA_US_SYMBOLS = {
+    "^NDX": ".NDX",   # 纳斯达克100
+    "^SPX": ".INX",   # 标普500
+    "^DJI": ".DJI",   # 道琼斯
+    "^IXIC": ".IXIC", # 纳斯达克综合
+}
 # 已知拆股事件：Sina/东财的"不复权"价格不会自动换算，需要手工调整
 SINA_SPLITS = {
     "BRK-B": [(pd.Timestamp("2010-01-21"), 50.0)],  # 伯克希尔 B 类股 1:50 拆分
@@ -35,7 +42,7 @@ SINA_EXTEND_BEFORE = pd.Timestamp("2010-01-01")
 
 # 这些标的已有更权威的 Yahoo 历史，新下载的数据只用来"续上尾巴"，
 # 不覆盖重叠区间（不同数据源的复权口径/指数口径可能有细微差异）
-APPEND_ONLY_TICKERS = {"QQQ", "SPY", "^NDX"}
+APPEND_ONLY_TICKERS = {"QQQ", "SPY", "^NDX", "^SPX"}
 
 PRICE_COLUMNS = ["Adj Close", "Close", "High", "Low", "Open", "Volume"]
 
@@ -124,10 +131,23 @@ def merge_price_history(new_data, filename):
     return merged
 
 
-def append_new_tail(new_data, filename):
+def _first_divergence(rel_diff, tolerance, run=3):
+    """返回第一段连续 run 个交易日相对偏差都超过 tolerance 的起始日期，没有则返回 None"""
+    bad = (rel_diff > tolerance).to_numpy()
+    for i in range(len(bad) - run + 1):
+        if bad[i:i + run].all():
+            return rel_diff.index[i]
+    return None
+
+
+def append_new_tail(new_data, filename, tolerance=0.002, strict=False):
     """
     "只续尾巴"模式：保留已有 CSV 的全部历史，只把比它更新的那几天接上去。
     新数据在接缝处按价格比例缩放到已有数据的口径，保证曲线连续。
+
+    strict=True（用于无复权问题的指数）：新旧数据应当逐日一致，若发现连续 3 个交易日
+    相对偏差 > tolerance，说明已有 CSV 的尾巴是此前用不同口径接错的，接缝回退到
+    偏离前最后一个一致的交易日再重接，避免把错误的尾巴当历史保留。
     """
     new_df = _flatten_price_columns(new_data)
     new_df.index = pd.to_datetime(new_df.index)
@@ -136,16 +156,31 @@ def append_new_tail(new_data, filename):
     old_df = _read_existing_csv(filename)
     if old_df is None or old_df.empty:
         return new_df
-    if old_df.index.max() >= new_df.index.max():
-        print(f"  已有数据 {old_df.index.max().date()} 不早于新数据，保持原文件")
-        return old_df
 
     ref = old_df.index.max()
     common = old_df.index.intersection(new_df.index)
+    if strict and len(common) and "Adj Close" in old_df.columns and "Adj Close" in new_df.columns:
+        old_adj = old_df.loc[common, "Adj Close"]
+        new_adj = new_df.loc[common, "Adj Close"].replace(0, float("nan"))
+        rel_diff = (old_adj / new_adj - 1).abs()
+        divergence = _first_divergence(rel_diff, tolerance)
+        if divergence is not None:
+            fixed_ref = old_df.index[old_df.index < divergence].max()
+            if pd.notna(fixed_ref) and fixed_ref < ref:
+                print(f"  已有尾巴与新数据口径不一致（从 {divergence.date()} 起偏离），"
+                      f"接缝从 {ref.date()} 回退到 {fixed_ref.date()}")
+                ref = fixed_ref
+
+    if ref == old_df.index.max() and old_df.index.max() >= new_df.index.max():
+        print(f"  已有数据 {old_df.index.max().date()} 不早于新数据，保持原文件")
+        return old_df
+
+    keep = old_df.loc[old_df.index <= ref]
     scale = 1.0
-    if len(common) and "Adj Close" in old_df.columns and "Adj Close" in new_df.columns:
+    common = keep.index.intersection(new_df.index)
+    if len(common) and "Adj Close" in keep.columns and "Adj Close" in new_df.columns:
         boundary = common[-1]
-        old_adj, new_adj = old_df.at[boundary, "Adj Close"], new_df.at[boundary, "Adj Close"]
+        old_adj, new_adj = keep.at[boundary, "Adj Close"], new_df.at[boundary, "Adj Close"]
         if pd.notna(old_adj) and pd.notna(new_adj) and new_adj:
             scale = old_adj / new_adj
 
@@ -153,16 +188,16 @@ def append_new_tail(new_data, filename):
     for col in ["Adj Close", "Close", "High", "Low", "Open"]:
         if col in tail.columns:
             tail[col] = tail[col] * scale
-    print(f"  只续新数据: 保留 {len(old_df)} 行历史，新增 {len(tail)} 行"
+    print(f"  只续新数据: 保留 {len(keep)} 行历史，新增 {len(tail)} 行"
           f"（{tail.index.min().date()} ~ {tail.index.max().date()}，接缝系数 x{scale:.6f}）")
 
-    merged = pd.concat([old_df, tail]).sort_index()
+    merged = pd.concat([keep, tail]).sort_index()
     return merged[~merged.index.duplicated(keep="last")]
 
 
 def _fetch_sina_us_daily(stock_symbol):
-    """Sina 美股日线（不复权）。代码用点号：BRK-B -> BRK.B。失败返回 None"""
-    symbol = stock_symbol.replace("-", ".").replace("^", "")
+    """Sina 美股日线（不复权）。个股用点号：BRK-B -> BRK.B；指数用 .NDX / .INX。失败返回 None"""
+    symbol = SINA_US_SYMBOLS.get(stock_symbol, stock_symbol.replace("-", ".").replace("^", ""))
     url = ("https://stock.finance.sina.com.cn/usstock/api/jsonp.php/x/"
            f"US_MinKService.getDailyK?symbol={symbol}")
     try:
@@ -276,6 +311,23 @@ def download_from_eastmoney(stock_symbol):
     return data
 
 
+def download_from_sina(stock_symbol):
+    """
+    第三备用下载通道：Sina 美股日线（不复权 OHLCV）。
+    对指数来说不存在分红/拆股，Adj Close 直接取 Close 即可；
+    个股若用此通道，Adj Close 仅为近似值（除权除息未处理）。
+    """
+    df = _fetch_sina_us_daily(stock_symbol)
+    if df is None or df.empty:
+        return None
+    data = df.copy()
+    data["Adj Close"] = data["Close"]
+    data = data[PRICE_COLUMNS]
+    data.columns = pd.MultiIndex.from_product([data.columns, [stock_symbol]], names=["Price", "Ticker"])
+    print(f"  使用 Sina 数据源: {stock_symbol} -> {SINA_US_SYMBOLS.get(stock_symbol, stock_symbol)}")
+    return data
+
+
 # 通过股票代码获取数据的函数
 def download_stock_data(stock_symbol):
     """下载并更新 data/ 下的历史数据：yfinance -> 东财 -> 合并已有历史 -> Sina 补更早历史"""
@@ -300,12 +352,15 @@ def download_stock_data(stock_symbol):
         print("yfinance 下载失败(返回空数据，可能是被限流)，改用备用数据源:", stock_symbol)
         data = download_from_eastmoney(stock_symbol)
     if data is None or data.empty:
+        print("东方财富未取到数据，改用第三备用源 Sina:", stock_symbol)
+        data = download_from_sina(stock_symbol)
+    if data is None or data.empty:
         print("所有数据源都失败，保留原文件不动:", stock_symbol)
         return
 
     # 新数据起点较晚时（如东财美股只到 2001 年），合并而不是覆盖已有历史
     if stock_symbol in APPEND_ONLY_TICKERS:
-        data = append_new_tail(data, filename)
+        data = append_new_tail(data, filename, strict=stock_symbol in SINA_US_SYMBOLS)
     else:
         data = merge_price_history(data, filename)
     # 历史太短时再用 Sina 的不复权日线补齐更早部分
@@ -332,7 +387,8 @@ if __name__ == "__main__":
     # QQQ（纳斯达克100 ETF）vs BRK-B（伯克希尔哈撒韦 B 类股）
     # 注意：Yahoo Finance 上伯克希尔 B 类股的代码是 "BRK-B"（早期是 "BRK.B"）
     # stock_list = ["QQQ", "BRK-B"]
-    # 本次：SPY/QQQ/^NDX 续到最新（保留 Yahoo 原历史），BRK-B 补齐 1996 年起的完整历史
-    stock_list = ["QQQ", "SPY", "^NDX", "BRK-B"]
+    # 本次：更新 ^NDX（纳斯达克100）与 ^SPX（标普500）到最新交易日
+    # （Yahoo 限流时自动走 Sina：^NDX -> .NDX，^SPX -> .INX；只续尾巴，保留原历史）
+    stock_list = ["^NDX", "^SPX"]
     for stock_symbol in stock_list:
         download_stock_data(stock_symbol)
